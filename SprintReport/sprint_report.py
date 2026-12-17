@@ -7,6 +7,13 @@ from jira import JIRA, JIRAError
 from SprintReport.jira_api import jira_api
 
 jira_server = ""
+debug = False
+
+
+def debug_print(*args, **kwargs):
+    "Print a debug message to stderr, but only when debug mode is enabled."
+    if debug:
+        print("DEBUG:", *args, file=sys.stderr, **kwargs)
 
 
 def get_bug_id(summary):
@@ -23,18 +30,54 @@ def get_bug_id(summary):
     return id
 
 
+def get_sprint_field_id(jira_api, default=10020):
+    "Discover the numeric id of the 'Sprint' custom field for this instance."
+    try:
+        for field in jira_api.fields():
+            if field.get("name") == "Sprint":
+                field_id = field["schema"]["customId"]
+                debug_print(f"Resolved 'Sprint' custom field id to cf[{field_id}]")
+                if field_id != default:
+                    debug_print(
+                        f"Note: the Sprint field id is {field_id}, not the "
+                        f"previously hardcoded {default} -- this was likely the "
+                        f"cause of empty results."
+                    )
+                return field_id
+    except (JIRAError, KeyError, IndexError) as e:
+        debug_print(f"Could not auto-discover the Sprint field id: {e}")
+
+    debug_print(f"Falling back to default Sprint field id cf[{default}]")
+    return default
+
+
 def find_issue_in_jira_sprint(jira_api, project, sprint):
     if not jira_api or not project:
         return {}
 
     found_issues = {}
 
+    sprint_field_id = get_sprint_field_id(jira_api)
+
     request = (
         f"project = {project} "
-        f'AND cf[10020] = "{sprint}" '
+        f'AND cf[{sprint_field_id}] = "{sprint}" '
         f"AND status in (Done, 'In Progress', 'In review', 'To do') ORDER BY 'Epic Link'"
     )
-    issues = jira_api.enhanced_search_issues(request, maxResults=0)
+    debug_print(f"Running JQL query: {request}")
+
+    try:
+        issues = jira_api.enhanced_search_issues(request, maxResults=0)
+    except JIRAError as e:
+        debug_print(f"JIRA returned an error for the search request: {e}")
+        if e.status_code in (401, 403):
+            debug_print(
+                "This looks like an authentication/permission problem. "
+                "Check your jira-login and jira-token in the credentials file."
+            )
+        raise
+
+    debug_print(f"JQL query returned {len(issues)} issue(s)")
 
     epics = {}
     # For each issue in JIRA with LP# in the title
@@ -151,14 +194,23 @@ def print_jira_report(jira_api, project, issues):
 def main(args=None):
     global jira_server
     global sprint
+    global debug
     parser = argparse.ArgumentParser(
         description="A script to return a a Markdown report of a Jira Sprint"
     )
 
     parser.add_argument("project", type=str, help="key of the Jira project")
     parser.add_argument("sprint", type=str, help="name of the Jira sprint")
+    parser.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="print debug information (connection, query, and errors) to stderr",
+    )
 
     opts = parser.parse_args(args)
+
+    debug = opts.debug
 
     try:
         api = jira_api()
@@ -168,11 +220,38 @@ def main(args=None):
 
     jira_server = api.server
 
-    jira = JIRA(api.server, basic_auth=(api.login, api.token))
+    debug_print(f"Connecting to Jira server: {api.server}")
+    debug_print(f"Authenticating as: {api.login}")
+
+    try:
+        jira = JIRA(api.server, basic_auth=(api.login, api.token))
+        # Force an authenticated request so auth problems surface here
+        # instead of looking like an empty sprint later on.
+        myself = jira.myself()
+        debug_print(
+            f"Authentication successful, logged in as: "
+            f"{myself.get('displayName', myself.get('emailAddress', api.login))}"
+        )
+    except JIRAError as e:
+        print(
+            f"ERROR: Could not connect to or authenticate with Jira: {e}",
+            file=sys.stderr,
+        )
+        if e.status_code in (401, 403):
+            print(
+                "This is an authentication/permission error. "
+                "Check your jira-login and jira-token in the credentials file.",
+                file=sys.stderr,
+            )
+        sys.exit(1)
 
     sprint = opts.sprint
     # Create a set of all Jira issues completed in a given sprint
-    issues = find_issue_in_jira_sprint(jira, opts.project, sprint)
+    try:
+        issues = find_issue_in_jira_sprint(jira, opts.project, sprint)
+    except JIRAError as e:
+        print(f"ERROR: Jira query failed: {e}", file=sys.stderr)
+        sys.exit(1)
 
     print_jira_report(jira, opts.project, issues)
 
